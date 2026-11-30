@@ -54,7 +54,11 @@ New characters start with buff count, spell hit, spell crit, spell power and has
 
 ## If something shows "--" or "?"
 
-A gray `--` means the game is hiding that stat from addons for now. Some situations lock stats this way. Worm Stats keeps checking and shows the number again as soon as the game allows it.
+In combat, the game restricts what addons can do with your stats. Worm Stats keeps most of them updating anyway:
+
+- **Live in combat:** crit, haste, spell power, primary stats, armor, dodge, parry and block. For "best school" crit and spell power, it shows the school that was best when you entered combat.
+- **Pre-combat value:** hit, attack power, ranged attack power, MP5 and the damage modifier are worked out by adding or multiplying values, which the game doesn't allow in combat. They show their value from just before the fight and update when it ends.
+- **Gray `--`:** the game won't share that stat at all right now. The buff count does this in combat. So does any stat on the list above if you log in or reload mid-fight, until the fight ends. Worm Stats keeps checking and shows the number as soon as it can.
 
 A stat shows `?` when the game couldn't give the addon a value for it. The first time that happens to a stat in a session, Worm Stats prints the reason in chat, starting with `Worm Stats: <stat> failed:`. If you report a problem, please include that line.
 

@@ -19,7 +19,7 @@ local WS = WormStats
 ---------------------------------------------------------------------------
 
 local RENDER_DELAY = 0.1   -- seconds to coalesce a burst of events into one redraw
-local LOCKED_RETRY = 2     -- seconds between redraws while any stat is locked
+local LOCKED_RETRY = 2     -- seconds between redraws while any stat is restricted
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -30,10 +30,23 @@ function WS.Print(msg)
 end
 local Print = WS.Print
 
--- In restricted content the client hands addons "secret" numbers: holding
--- one is fine, but arithmetic or comparison on it throws. Getters check with
--- Secret() and return LOCKED instead, and Render retries until it clears.
+-- In restricted content (combat, on Forever) the client hands addons "secret"
+-- numbers: holding one is fine, but Lua arithmetic, comparison and
+-- string.format on it throw. A FontString's own formatter runs in the client
+-- and accepts them, so secret stats can still be displayed (FormatSecret).
+-- Stats that need math show their last clean value instead, or LOCKED if
+-- there is none.
 local LOCKED = "|cff808080--|r"
+
+-- Set by the helpers below while a getter runs, and read by Render: nil when
+-- the value was clean, "restricted" when it's secret or remembered from before
+-- the restriction, "locked" when nothing could be shown.
+local status
+
+local function Locked()
+    status = "locked"
+    return LOCKED
+end
 
 local function Secret(...)
     if not issecretvalue then return false end
@@ -43,54 +56,121 @@ local function Secret(...)
     return false
 end
 
+-- Hidden scratch region for FormatSecret. Never shown or measured.
+local scratchFrame = CreateFrame("Frame")
+scratchFrame:Hide()
+local scratch = scratchFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+
+local function ClearScratch()
+    if scratch.ClearText then return pcall(scratch.ClearText, scratch) end
+    return pcall(scratch.SetText, scratch, "")
+end
+
+-- Formats a secret number for display. The result is secret too: it may only
+-- be concatenated and handed to SetText, never compared or inspected.
+local function FormatSecret(fmt, v, suffix)
+    if scratch then
+        local ok, text = false, nil
+        if ClearScratch() and pcall(scratch.SetFormattedText, scratch, fmt, v) then
+            ok, text = pcall(scratch.GetText, scratch)
+        end
+        if ClearScratch() and ok and type(text) == "string" then
+            status = "restricted"
+            return text
+        end
+        scratch = nil   -- don't reuse a region left in an unknown state
+    end
+    -- Fallback: Blizzard's whole-number formatter also accepts secrets.
+    if C_StringUtil and C_StringUtil.RoundToNearestString then
+        local ok, text = pcall(C_StringUtil.RoundToNearestString, v)
+        if ok and type(text) == "string" then
+            status = "restricted"
+            return text .. suffix
+        end
+    end
+    return Locked()
+end
+
 local function Pct(v)
     if not v then return nil end
-    if Secret(v) then return LOCKED end
+    if Secret(v) then return FormatSecret("%.1f%%", v, "%") end
     return string.format("%.1f%%", v)   -- one decimal, like the character sheet
 end
 
 local function Int(v)
     if not v then return nil end
-    if Secret(v) then return LOCKED end
+    if Secret(v) then return FormatSecret("%.0f", v, "") end
     return string.format("%d", math.floor(v + 0.5))
+end
+
+-- Last clean text for stats built with math the client won't do on secret
+-- values (sums, products). They show it until the restriction lifts.
+local lastClean = {}
+
+local function Remember(key, text)
+    lastClean[key] = text
+    return text
+end
+
+local function Recall(key)
+    if lastClean[key] then
+        status = "restricted"
+        return lastClean[key]
+    end
+    return Locked()
 end
 
 -- Spell schools: 2 holy, 3 fire, 4 nature, 5 frost, 6 shadow, 7 arcane
 local SCHOOLS = { 2, 3, 4, 5, 6, 7 }
 
-local function BestOverSchools(fn)
+-- Best value across schools. Secret values can't be compared, so the winning
+-- school is remembered from the last clean read and its live value used while
+-- restricted. The second return is true when no winner is known yet.
+local bestSchool = {}
+
+local function BestOverSchools(fn, key)
     if not fn then return nil end
-    local best
+    local values, restricted = {}, false
     for _, s in ipairs(SCHOOLS) do
-        local v = fn(s)
-        if Secret(v) then return v end   -- can't compare it; Pct/Int show LOCKED
-        if v and (not best or v > best) then best = v end
+        values[s] = fn(s)
+        if Secret(values[s]) then restricted = true end
     end
+    if restricted then
+        local s = bestSchool[key]
+        if not s then return nil, true end
+        return values[s]
+    end
+    local best, bestS
+    for _, s in ipairs(SCHOOLS) do
+        local v = values[s]
+        if v and (not best or v > best) then best, bestS = v, s end
+    end
+    bestSchool[key] = bestS
     return best
 end
 
 -- Hit as the character sheet shows it: talents and buffs (the modifier) plus
 -- hit rating from gear. Either part can be missing on a given client.
-local function HitTotal(modFn, rating)
+local function HitTotal(modFn, rating, key)
     local mod = modFn and modFn()
     local bonus = GetCombatRatingBonus and rating and GetCombatRatingBonus(rating)
-    if Secret(mod, bonus) then return LOCKED end
+    if Secret(mod, bonus) then return Recall(key) end
     if not mod and not bonus then return nil end
-    return Pct((mod or 0) + (bonus or 0))
+    return Remember(key, Pct((mod or 0) + (bonus or 0)))
 end
 
 -- Returns the count, or LOCKED while the client is hiding auras. Unlike stats,
 -- the aura API doesn't hand back a secret value; it refuses outright.
 local function CountBuffs()
     if C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret() then
-        return LOCKED
+        return Locked()
     end
     local n = 0
     if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
         for i = 1, 255 do
             local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, "player", i, "HELPFUL")
             if not ok then
-                if tostring(aura):find("secret") then return LOCKED end
+                if tostring(aura):find("secret") then return Locked() end
                 error(aura, 0)
             end
             if not aura then break end
@@ -113,15 +193,17 @@ WS.STATS = {
     buffs = { label = "BUFFS", name = "Buff count", get = function() return tostring(CountBuffs()) end },   -- LOCKED passes through tostring
 
     spellhit = { label = "HIT", name = "Spell hit", get = function()
-        return HitTotal(GetSpellHitModifier, CR_HIT_SPELL)
+        return HitTotal(GetSpellHitModifier, CR_HIT_SPELL, "spellhit")
     end },
 
     meleehit = { label = "HIT", name = "Melee hit", get = function()
-        return HitTotal(GetHitModifier, CR_HIT_MELEE)
+        return HitTotal(GetHitModifier, CR_HIT_MELEE, "meleehit")
     end },
 
     spellcrit = { label = "CRIT", name = "Spell crit (best school)", get = function()
-        return Pct(BestOverSchools(GetSpellCritChance))
+        local v, unknown = BestOverSchools(GetSpellCritChance, "spellcrit")
+        if unknown then return Locked() end
+        return Pct(v)
     end },
 
     meleecrit = { label = "CRIT", name = "Melee crit", get = function()
@@ -129,7 +211,9 @@ WS.STATS = {
     end },
 
     sp = { label = "SP", name = "Spell power (best school)", get = function()
-        return Int(BestOverSchools(GetSpellBonusDamage))
+        local v, unknown = BestOverSchools(GetSpellBonusDamage, "sp")
+        if unknown then return Locked() end
+        return Int(v)
     end },
 
     shadow = { label = "SHADOW", name = "Shadow spell power", get = function()
@@ -165,20 +249,20 @@ WS.STATS = {
     mp5 = { label = "MP5", name = "Mana regen while casting (per 5s)", get = function()
         if not GetManaRegen then return nil end
         local _, casting = GetManaRegen()
-        if Secret(casting) then return LOCKED end
-        return casting and Int(casting * 5)
+        if Secret(casting) then return Recall("mp5") end
+        return casting and Remember("mp5", Int(casting * 5))
     end },
 
     ap = { label = "AP", name = "Melee attack power", get = function()
         local base, pos, neg = UnitAttackPower("player")
-        if Secret(base, pos, neg) then return LOCKED end
-        return Int(base + pos + neg)
+        if Secret(base, pos, neg) then return Recall("ap") end
+        return Remember("ap", Int(base + pos + neg))
     end },
 
     dmg = { label = "DMG", name = "Physical damage modifier", get = function()
         local mult = select(7, UnitDamage("player"))
-        if Secret(mult) then return LOCKED end
-        return mult and Pct(mult * 100)
+        if Secret(mult) then return Recall("dmg") end
+        return mult and Remember("dmg", Pct(mult * 100))
     end },
 
     int = { label = "INT", name = "Intellect", get = function() return Int(select(2, UnitStat("player", 4))) end },
@@ -191,8 +275,8 @@ WS.STATS = {
 
     rap = { label = "RAP", name = "Ranged attack power", get = function()
         local base, pos, neg = UnitRangedAttackPower("player")
-        if Secret(base, pos, neg) then return LOCKED end
-        return Int(base + pos + neg)
+        if Secret(base, pos, neg) then return Recall("rap") end
+        return Remember("rap", Int(base + pos + neg))
     end },
 
     rangedcrit = { label = "RCRIT", name = "Ranged crit", get = function()
@@ -288,9 +372,10 @@ end
 local reported = {}
 
 -- Stat events can't be counted on to fire when a restriction lifts, so while
--- anything shows LOCKED, keep redrawing on a timer until the numbers return.
+-- anything is restricted, keep redrawing on a timer. That also keeps live
+-- secret values current and swaps remembered ones back once math is allowed.
 local retryPending = false
-local function RetryLocked()
+local function RetryRestricted()
     if retryPending then return end
     retryPending = true
     C_Timer.After(LOCKED_RETRY, function() retryPending = false; WS.Render() end)
@@ -299,22 +384,32 @@ end
 function WS.Render()
     local db = WormStatsCharDB
     if not db then return end
-    local parts, anyLocked = {}, false
+    -- Built with plain concatenation: parts may be secret strings, which can
+    -- be joined and displayed but not inspected.
+    local text, restricted = nil, false
     for _, k in ipairs(db.order) do
         if db.enabled[k] then
+            status = nil
             local ok, v = pcall(STATS[k].get)
             if not ok and not reported[k] then
                 reported[k] = true
                 Print(STATS[k].name .. " failed: " .. tostring(v))
             end
-            if ok and v == LOCKED then anyLocked = true end
-            parts[#parts + 1] = STATS[k].label .. " " .. ((ok and v) or "?")
+            if status then restricted = true end
+            local part = STATS[k].label .. " " .. ((ok and v) or "?")
+            text = text and (text .. db.spacing .. part) or part
         end
     end
-    line.text:SetText(table.concat(parts, db.spacing))
-    line:SetWidth(math.max(line.text:GetStringWidth() + 16, 60))
-    line:SetHeight(line.text:GetStringHeight() + 8)
-    if anyLocked then RetryLocked() end
+    line.text:SetText(text or "")
+    -- Text containing secret values measures as a secret size, so keep the
+    -- last clean size until it can be measured again.
+    local okW, w = pcall(line.text.GetStringWidth, line.text)
+    local okH, h = pcall(line.text.GetStringHeight, line.text)
+    if okW and okH and not Secret(w, h) then
+        line:SetWidth(math.max(w + 16, 60))
+        line:SetHeight(h + 8)
+    end
+    if restricted then RetryRestricted() end
 end
 
 -- Coalesce bursts of events into one redraw.
@@ -371,6 +466,7 @@ f:SetScript("OnEvent", function(_, event, ...)
         TryEvent("UNIT_ATTACK_SPEED", "player")
         TryEvent("UNIT_SPELL_HASTE", "player")
         TryEvent("UNIT_MAXPOWER", "player")
+        TryEvent("PLAYER_REGEN_ENABLED")   -- redraw clean as soon as combat ends
         return
     end
 
